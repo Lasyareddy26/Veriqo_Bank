@@ -67,7 +67,7 @@ flowchart TD
     D --> D1["intent · entities ·<br/>sentiment · search query"]
 
     D1 --> E["2 · Retrieval (RAG)"]
-    E --> E1["TF-IDF over knowledge base<br/>→ top-3 policy snippets"]
+    E --> E1["TF-IDF over knowledge base<br/>→ top 3 within 60% of best"]
 
     D1 --> F["3 · Drafting agent"]
     E1 --> F
@@ -120,7 +120,7 @@ flowchart LR
     Q["searchQuery<br/>'personal loan review delay'"] --> T["Tokenize<br/>drop stop-words"]
     T --> S["Score each article<br/>TF-IDF"]
     S --> B["Title + tag matches<br/>weighted ×2.2"]
-    B --> R["Rank → top 3"]
+    B --> R["Rank → top 3<br/>(within 60% of best)"]
     R --> O["Snippets → drafting agent<br/>+ titles → 'Sources' chips"]
 
     KB[("14 seeded policy /<br/>FAQ articles")] --> S
