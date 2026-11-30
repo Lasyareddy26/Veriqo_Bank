@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Veriqo.Api.Models;
 using Veriqo.Api.Settings;
 using Microsoft.Extensions.Options;
@@ -64,14 +65,14 @@ public class GroqChatClient
     public string Model => _cfg.Model;
 
     /// <summary>One chat completion in JSON mode; returns the parsed root element, or null on failure.</summary>
-    public async Task<JsonElement?> CompleteJsonAsync(string system, string user)
+    public async Task<JsonElement?> CompleteJsonAsync(string system, string user, double temperature = 0.3)
     {
         try
         {
             var payload = new
             {
                 model = _cfg.Model,
-                temperature = 0.3,
+                temperature,
                 max_tokens = 2000,
                 response_format = new { type = "json_object" },
                 messages = new object[]
@@ -80,11 +81,26 @@ public class GroqChatClient
                     new { role = "user", content = user }
                 }
             };
-            using var req = new HttpRequestMessage(HttpMethod.Post, $"{_cfg.BaseUrl.TrimEnd('/')}/chat/completions");
-            req.Headers.Add("Authorization", $"Bearer {_cfg.ApiKey}");
-            req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+            var json = JsonSerializer.Serialize(payload);
+            HttpRequestMessage Build()
+            {
+                var req = new HttpRequestMessage(HttpMethod.Post, $"{_cfg.BaseUrl.TrimEnd('/')}/chat/completions");
+                req.Headers.Add("Authorization", $"Bearer {_cfg.ApiKey}");
+                req.Content = new StringContent(json, Encoding.UTF8, "application/json");
+                return req;
+            }
 
-            var resp = await _http.SendAsync(req);
+            var resp = await _http.SendAsync(Build());
+            if ((int)resp.StatusCode == 429)
+            {
+                // Free-tier per-minute token limits: wait what the provider asks (capped) and retry once.
+                var wait = resp.Headers.RetryAfter?.Delta ?? TimeSpan.FromSeconds(4);
+                if (wait > TimeSpan.FromSeconds(10)) wait = TimeSpan.FromSeconds(10);
+                _log.LogInformation("Groq rate-limited; retrying in {Seconds:F1}s", wait.TotalSeconds);
+                await Task.Delay(wait);
+                resp.Dispose();
+                resp = await _http.SendAsync(Build());
+            }
             var body = await resp.Content.ReadAsStringAsync();
             if (!resp.IsSuccessStatusCode) { _log.LogWarning("Groq {Status}: {Body}", resp.StatusCode, body); return null; }
 
@@ -152,15 +168,15 @@ public class MultiAgentAssistant : IAiAssistant
 
         // 3. Drafting agent — grounded in retrieved policy
         var draftUser = $"{ctx.Render()}\n\nDetected intent: {intent}\n\nRETRIEVED BANK POLICY (ground your specifics in this; do not invent policy):\n{kb}";
-        var draft = await _groq.CompleteJsonAsync(DraftPrompt, draftUser);
+        var draft = await _groq.CompleteJsonAsync(DraftPrompt, draftUser, temperature: 0.1);
         if (draft == null) return await _fallback.AnalyzeAsync(ctx);
         var summary = Str(draft, "summary", "");
-        var reply = Str(draft, "suggestedReply", "");
+        var reply = CleanReply(Str(draft, "suggestedReply", ""));
         pipeline.Add("Drafting agent: policy-grounded reply");
 
         // 4. Next-best-action agent
         var actionUser = $"{ctx.Render()}\n\nIntent: {intent}\nRelevant policy:\n{kb}";
-        var actionRes = await _groq.CompleteJsonAsync(ActionPrompt, actionUser);
+        var actionRes = await _groq.CompleteJsonAsync(ActionPrompt, actionUser, temperature: 0.1);
         var actions = actionRes != null ? StrList(actionRes, "nextBestActions") : new();
         if (actions.Count == 0) actions = DefaultActions(ctx);
         pipeline.Add("Next-best-action agent");
@@ -210,18 +226,59 @@ public class MultiAgentAssistant : IAiAssistant
         }
         """;
 
-    private const string DraftPrompt = """
-        You are the drafting agent for a bank support AGENT (you write a draft the human will send to the customer).
-        Use the application context and the RETRIEVED BANK POLICY to write the reply. Ground every specific
-        (timelines, required documents, procedures) in the retrieved policy — do NOT invent policy or promise approval.
+    public const string BankName = "Veriqo Bank";
+    public const string SignOff = "Veriqo Bank Support Team";
+
+    private const string DraftPrompt = $$"""
+        You are the drafting agent for a support AGENT at {{BankName}}. You write a reply the human agent will
+        review and send to the customer, so it must be ready to send as-is.
+
+        Facts and policy:
+        - Use ONLY facts from the application context and the RETRIEVED BANK POLICY. Every specific — timelines,
+          amounts, required documents, procedures, signatures, accounts — must come from one of those.
+        - Before writing, list each question the customer asked. For each one, check whether a retrieved policy
+          snippet or the application context answers it explicitly. If not, you do NOT know the answer: do not
+          guess, do not describe what banks "typically" or "normally" do, and do not say something is or is not
+          required. Instead say the team will confirm that specific point.
+          Example — customer asks "How long does disbursal take and do I need to sign anything?" and no snippet
+          covers disbursal: "Our loans team will confirm your disbursal date and whether any further signatures
+          are needed, and we'll update you on this ticket."
+        - Never promise an approval, a decision, or a date that is not in the context.
+        - Any other bank the customer mentions (for example where they hold a salary account) is NOT {{BankName}};
+          never present it as us.
+
+        Style:
+        - Address the customer by first name. Warm, concise, plain text: no markdown, no bold, no headings or
+          section titles — just short paragraphs.
+        - Never use placeholders or brackets such as [Your Name], [Your Bank], [date] or [X].
+        - End exactly with:
+          Best regards,
+          {{SignOff}}
+
         Return ONLY JSON: { "summary": "2-3 sentence summary of the ticket", "suggestedReply": "the draft reply" }
         """;
 
-    private const string ActionPrompt = """
-        You are the operations agent. Based on the ticket, the application status, and the bank policy, list 2-4
-        concrete next-best actions for the SUPPORT AGENT (not the customer) to take. Be specific and policy-aligned.
+    private const string ActionPrompt = $$"""
+        You are the operations agent at {{BankName}}. Based on the ticket, the application status, and the bank
+        policy, list 2-4 concrete next-best actions for the SUPPORT AGENT (not the customer) to take. Be specific
+        and policy-aligned. Only mention a timeline, document, signature, agreement or procedure if it appears in
+        the policy or the application context — never assume one exists (no "typical" timelines, no assumed
+        e-signature or agreement steps). Where the policy is silent, the action is to confirm that point with the
+        responsible team.
         Return ONLY JSON: { "nextBestActions": ["action 1", "action 2"] }
         """;
+
+    /// <summary>Last-line guard: strip markdown emphasis and any template placeholders the model left in.</summary>
+    internal static string CleanReply(string reply)
+    {
+        if (string.IsNullOrWhiteSpace(reply)) return reply;
+        var r = reply.Replace("**", "").Replace("__", "");
+        r = Regex.Replace(r, @"\[(Your|Bank)[^\]]*Bank[^\]]*\]", BankName, RegexOptions.IgnoreCase);
+        // drop lines that are nothing but a placeholder (e.g. "[Your Name]"), then any inline leftovers
+        r = Regex.Replace(r, @"^[ \t]*\[[^\]\n]{1,40}\][ \t]*\r?\n?", "", RegexOptions.Multiline);
+        r = Regex.Replace(r, @"[ \t]*\[(Your|Agent|Insert|Name|Date)[^\]\n]{0,40}\]", "", RegexOptions.IgnoreCase);
+        return r.Trim();
+    }
 }
 
 /// <summary>Deterministic offline assistant — realistic multi-field output without any API key.</summary>
@@ -260,7 +317,7 @@ public class MockAiAssistant : IAiAssistant
             (ctx.MissingDocuments.Count > 0
                 ? $"To move things forward we still need your {string.Join(" and ", ctx.MissingDocuments)} — once uploaded, our team will review within 2–3 business days."
                 : (policy != null ? policy.Split('.').FirstOrDefault() + ". " : "Our team is reviewing it and you'll be notified as soon as there's an update.")) +
-            "\n\nWe appreciate your patience and are here if you have any other questions.\n\nBest regards,\nVeriqo Support";
+            "\n\nWe appreciate your patience and are here if you have any other questions.\n\nBest regards,\n" + MultiAgentAssistant.SignOff;
 
         return new AiAnalysis
         {

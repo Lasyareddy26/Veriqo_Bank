@@ -20,6 +20,8 @@ public class KeywordRetriever : IKnowledgeRetriever
     private readonly MongoDbContext _db;
     public KeywordRetriever(MongoDbContext db) => _db = db;
 
+    private const double RelativeCutoff = 0.6;
+
     private static readonly HashSet<string> Stop = new(StringComparer.OrdinalIgnoreCase)
     {
         "the","a","an","and","or","of","to","for","in","on","is","are","my","i","you","your","it","this","that",
@@ -63,11 +65,13 @@ public class KeywordRetriever : IKnowledgeRetriever
         })
         .Where(x => x.score > 0)
         .OrderByDescending(x => x.score)
-        .Take(k)
-        .Select(x => x.Article)
         .ToList();
+        if (scored.Count == 0) return new();
 
-        return scored;
+        // Keep only articles reasonably close to the best match, so a single shared word
+        // (e.g. "income") doesn't drag an unrelated policy into the drafting context.
+        var cutoff = scored[0].score * RelativeCutoff;
+        return scored.Where(x => x.score >= cutoff).Take(k).Select(x => x.Article).ToList();
     }
 
     private static List<string> Tokenize(string text) =>
