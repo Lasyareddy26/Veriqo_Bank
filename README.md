@@ -1,207 +1,308 @@
 # Veriqo Bank — Digital Onboarding Portal
 
-A secure, full-stack banking onboarding application. Customers register, build a
-verified profile, apply for banking products, upload KYC documents that are
-automatically checked with OCR, and track their application status. Bank admins
-review applications, verify documents, and approve/reject — with a full audit trail.
+A full-stack banking onboarding platform. Customers register, build a verified KYC profile,
+apply for banking products and upload documents that are **checked automatically** (OCR,
+forensics, official-registry lookup). Bank staff review applications with an explainable
+risk report, approve or reject with a full audit trail, and answer support tickets with a
+**multi-agent + RAG AI assistant**.
 
-Both parts of the WM Joiners assessment are implemented: **Part 1** (customer portal +
-KYC + admin review) and **Part 2** (an AI support assistant for admins — ticket
-summarization, sentiment, suggested replies, next-best-actions).
+Both parts of the WM Joiners assessment are implemented:
+**Part 1** — customer portal, KYC verification and admin review ·
+**Part 2** — AI support assistant (ticket summarisation, sentiment, suggested replies, next-best actions).
 
-### 📐 Architecture deep-dives (with diagrams)
+**Contents** — [Highlights](#highlights) · [Architecture](#architecture) · [Pipelines](#pipelines) ·
+[Screenshots](#screenshots) · [Tech stack](#tech-stack) · [Getting started](#getting-started) ·
+[Configuration](#configuration) · [Project structure](#project-structure)
 
-- [**Document verification pipeline**](docs/DOCUMENT_VERIFICATION.md) — how an uploaded KYC
-  file becomes an explainable *genuine / review / fraudulent* verdict: file-safety, duplicate
-  detection, OCR, the ML forensics microservice, and the official registry check.
-- [**AI support assistant**](docs/AI_ASSISTANT.md) — the multi-agent + RAG pipeline that
-  triages a ticket, retrieves bank policy, and drafts a grounded reply for the agent.
+---
+
+## Highlights
+
+| Area | What you get |
+|---|---|
+| 🔐 **Secure auth** | ASP.NET Core Identity on MongoDB (PBKDF2, password policy, lockout after 5 failures), email OTP verification, JWT + roles, optional Google sign-in, separate staff portal |
+| 🧾 **6 products** | Savings, Current Account, Credit Card, Personal Loan, Home Loan, Fixed Deposit — each with its own dynamic form and required-document list |
+| 🔎 **Explainable KYC** | Per-document pass / warn / fail checklist: file safety, duplicates, metadata, ML tamper detection, OCR, name / DOB / ID match, expiry, recency, income, employer, official registry |
+| 🧑‍⚖️ **Human in the loop** | The system scores and flags; staff verify documents and decide. Every action lands in an append-only audit log |
+| 🤖 **AI support assistant** | Triage (intent, entities, sentiment, urgency) → policy retrieval → grounded draft reply → next-best actions, with the policy sources shown. PII is masked before any LLM call |
+| ✉️ **Notifications** | In-app notifications on every status change; transactional emails for OTP and approvals (Gmail SMTP) |
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TB
+    CP["🖥️ Customer portal<br/>React 19 SPA · :5173"]
+    AP["🛡️ Admin console<br/>React 19 SPA · :5173"]
+    CTRL["⚙️ ASP.NET Core 10 Web API · :5105<br/>Auth · Profile · Products · Applications · Documents<br/>Tickets · Notifications · Admin controllers"]
+    SVC["Services<br/>DocumentAnalyzer · ApplicationService · AiAssistant · KnowledgeRetriever<br/>IdentityVerifier · EmailService · NotificationService · AuditService"]
+
+    DB[("MongoDB<br/>users · profiles · applications<br/>documents · tickets · knowledge<br/>registry · audit_logs")]
+    FILES[("Private file store<br/>Storage/uploads")]
+    OCR["Tesseract 5<br/>OCR"]
+    ML["🧪 Forensics service<br/>FastAPI · ELA · CNN<br/>:8000 · optional"]
+    REG["ID registry<br/>mock / DigiLocker"]
+    LLM["🤖 LLM · Groq<br/>optional"]
+    SMTP["✉️ SMTP<br/>Gmail"]
+
+    CP -- "REST + JWT" --> CTRL
+    AP -- "REST + JWT" --> CTRL
+    CTRL --> SVC
+    SVC --> DB & FILES & OCR & ML & REG & LLM & SMTP
+
+    classDef app fill:#F6E3DA,stroke:#C0613D,color:#3B1B0E;
+    classDef ext fill:#DCEAF5,stroke:#3A6EA5,color:#13293D;
+    classDef store fill:#ECECEC,stroke:#555,color:#1a1a1a;
+    class CP,AP,CTRL,SVC app;
+    class OCR,ML,REG,LLM,SMTP ext;
+    class DB,FILES store;
+```
+
+Optional dependencies **degrade gracefully**: if the forensics service is down that check is
+skipped; if no LLM key is set (or the provider fails) a deterministic mock assistant takes over;
+if SMTP isn't configured the OTP is shown on screen in development.
+
+---
+
+## Pipelines
+
+### 1 · Onboarding & authentication
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor C as Customer
+    participant UI as React SPA
+    participant API as Auth API
+    participant DB as MongoDB
+    participant M as Gmail SMTP
+
+    C->>UI: Register (email + strong password)
+    UI->>API: POST /api/auth/register
+    API->>DB: Create user (PBKDF2 hash) + 6-digit OTP (10 min)
+    API->>M: Send OTP email
+    C->>UI: Enter code
+    UI->>API: POST /api/auth/verify-otp
+    API-->>UI: JWT (role = Customer)
+    C->>UI: Complete KYC profile (name, DOB, ID number, address, employment, income)
+    UI->>API: PUT /api/profile
+    Note over UI,API: Applications unlock once the profile is complete
+```
+
+### 2 · Application lifecycle
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Submitted: Customer applies
+    Submitted --> UnderReview: Every required document uploaded (automatic)
+    UnderReview --> ActionRequired: Staff request info (note required)
+    ActionRequired --> UnderReview: Customer responds · staff mark reviewing
+    UnderReview --> Approved: Staff approve
+    UnderReview --> Rejected: Staff reject (note required)
+    Approved --> [*]: In-app notification + approval email
+    Rejected --> [*]: In-app notification with reason
+```
+
+Every status change sends the customer an **in-app notification**; every staff action
+(document verify/reject, decision, ticket reply, AI analysis) is written to the **audit log**.
+
+### 3 · Automated KYC document verification
+
+```mermaid
+flowchart TD
+    U["📤 Upload<br/>JPG · PNG · PDF ≤ 5 MB"] --> V["🛡️ File integrity<br/>magic bytes · size · SHA-256 duplicates<br/>editor metadata (Photoshop, Canva…)"]
+    V --> F["🧪 ML forensics (optional)<br/>ELA · copy-move · CNN"]
+    F --> O["🔤 OCR & identity<br/>Tesseract text + confidence<br/>document-type markers · name match"]
+    O --> S{"Type-specific rules"}
+    S -->|Government ID| G["ID number · DOB · expiry<br/>+ official registry lookup"]
+    S -->|Address proof| A["Issued within 3 months"]
+    S -->|Salary slip| P["Monthly pay × 12 vs. declared income"]
+    S -->|Bank statement| B["Transactions detected"]
+    S -->|Employment letter| E["Employer matches profile"]
+    G & A & P & B & E --> R["Risk score 0–100<br/>Low · Medium · High + verdict<br/>itemised pass / warn / fail"]
+    R --> Q["Application risk recomputed<br/>→ admin review queue"]
+
+    classDef ml fill:#DCEAF5,stroke:#3A6EA5,color:#13293D;
+    classDef out fill:#DAF0DD,stroke:#2E7D4F,color:#15371F;
+    class F,G ml;
+    class R,Q out;
+```
+
+The **official-registry check is the authoritative genuine-vs-fraud signal**; the ML model is a
+supporting, warn-only signal so a model miss never flips a genuine document to fraud.
+Deep dive with scoring tables: [docs/DOCUMENT_VERIFICATION.md](docs/DOCUMENT_VERIFICATION.md).
+
+### 4 · AI support assistant (multi-agent + RAG)
+
+```mermaid
+flowchart TD
+    T["🎫 Ticket thread + linked application<br/>status · risk flags · missing documents"] --> M["PII masking<br/>ID numbers and long digit runs redacted"]
+    M --> A1["1 · Triage agent (NLP)<br/>intent · entities · sentiment · urgency · search query"]
+    A1 --> R["2 · Retrieval (RAG)<br/>TF-IDF over the bank policy knowledge base<br/>top 3 within 60% of the best match"]
+    A1 & R --> A2["3 · Drafting agent<br/>summary + reply grounded only in policy & context<br/>unknowns deferred to the team · no placeholders"]
+    A1 & R --> A3["4 · Next-best-action agent<br/>2–4 concrete steps for the support agent"]
+    A2 & A3 --> P["Admin panel<br/>summary · sentiment · reply · actions · sources"]
+    P --> H["👩‍💼 Agent edits · sends<br/>sets Awaiting customer / Resolved"]
+
+    classDef agent fill:#E7DBF0,stroke:#6B4C8A,color:#2E1A42;
+    classDef rag fill:#DAF0DD,stroke:#2E7D4F,color:#15371F;
+    class A1,A2,A3 agent;
+    class R rag;
+```
+
+The assistant only **suggests** — a human always reviews and sends. Rate-limited LLM calls are
+retried once; any failure falls back to the offline mock. Deep dive:
+[docs/AI_ASSISTANT.md](docs/AI_ASSISTANT.md).
+
+### 5 · Support ticket lifecycle
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Open: Customer raises a ticket (optionally linked to an application)
+    Open --> PendingCustomer: Agent replies
+    PendingCustomer --> Open: Customer replies
+    Open --> Resolved: Agent resolves
+    PendingCustomer --> Resolved: Agent resolves
+    Resolved --> Closed
+    Open --> Closed
+```
+
+---
+
+## Screenshots
+
+> Personal identifiers (Aadhaar number, phone, street address) are masked.
+
+### Customer onboarding
+
+| | |
+|:---:|:---:|
+| <img src="docs/screenshots/02-login-filled.png" alt="Sign in" /> | <img src="docs/screenshots/03-dashboard-1.png" alt="Dashboard" /> |
+| Sign in | Customer dashboard |
+| <img src="docs/screenshots/05-profile-edit-1.png" alt="KYC profile" /> | <img src="docs/screenshots/07-products-1.png" alt="Products" /> |
+| KYC profile (ID & contact details masked) | Product catalogue |
+| <img src="docs/screenshots/08-apply-personal-loan-2.png" alt="Apply" /> | <img src="docs/screenshots/09-application-created-1.png" alt="Application created" /> |
+| Dynamic Personal Loan form | Application created — 5 documents required |
+
+### Automated document verification
+
+| | |
+|:---:|:---:|
+| <img src="docs/screenshots/11-all-documents-uploaded-3.png" alt="Documents uploaded" /> | <img src="docs/screenshots/15-notifications.png" alt="Notifications" /> |
+| All documents in → auto-moved to *Under review* | In-app notifications |
+| <img src="docs/screenshots/12-aadhaar-verification-details.png" alt="Aadhaar report" /> | <img src="docs/screenshots/13-salary-slip-verification-details.png" alt="Salary slip report" /> |
+| Aadhaar: ID / DOB match, registry & expiry warnings | Salary slip: income consistent with the profile |
+
+### Admin review
+
+| | |
+|:---:|:---:|
+| <img src="docs/screenshots/20-admin-login.png" alt="Staff portal" /> | <img src="docs/screenshots/21-admin-review-queue.png" alt="Review queue" /> |
+| Separate staff portal | Review queue with live stats, status & risk filters |
+
+### Support tickets & AI assistant
+
+| | |
+|:---:|:---:|
+| <img src="docs/screenshots/17-raise-ticket-form.png" alt="Raise ticket" /> | <img src="docs/screenshots/18-ticket-submitted.png" alt="Ticket submitted" /> |
+| Customer raises a ticket linked to the loan | Ticket listed as *Open* |
+| <img src="docs/screenshots/19-customer-ticket-view.png" alt="Customer ticket view" /> | <img src="docs/screenshots/23-admin-ticket-before-ai.png" alt="Agent view" /> |
+| Customer's conversation view | Agent's view — one click to *Analyze with AI* |
+| <img src="docs/screenshots/24-ai-analysis-1-summary-sentiment.png" alt="AI summary" /> | <img src="docs/screenshots/24-ai-analysis-2-suggested-reply.png" alt="AI reply" /> |
+| Pipeline · sentiment · urgency · intent · entities · summary | Policy-grounded suggested reply |
+| <img src="docs/screenshots/24-ai-analysis-3-next-best-actions.png" alt="Next-best actions" /> | <img src="docs/screenshots/25-reply-in-editor.png" alt="Reply in editor" /> |
+| Next-best actions + RAG sources | Agent reviews the reply and sets the status |
+| <img src="docs/screenshots/26-admin-replied-awaiting-customer.png" alt="Agent replied" /> | <img src="docs/screenshots/27-customer-ticket-awaiting-reply.png" alt="Awaiting customer" /> |
+| Reply sent — *Awaiting customer* | Customer sees the update |
+| <img src="docs/screenshots/29-customer-follow-up.png" alt="Customer follow-up" /> | <img src="docs/screenshots/47-approval-email.png" alt="Approval email" /> |
+| Customer follows up in the thread | ✉️ Approval email with the reviewer's note |
+
+---
 
 ## Tech stack
 
-| Layer      | Technology                                             |
-|------------|--------------------------------------------------------|
-| Frontend   | React 19 + Vite, React Router, Axios (Claude-themed UI)|
-| Backend    | ASP.NET Core 10 Web API (C#)                           |
-| Database   | MongoDB (via the official MongoDB .NET driver)         |
-| Auth       | ASP.NET Core Identity (PBKDF2 hashing, lockout, policy) on MongoDB, JWT for the SPA, roles |
-| OCR        | Tesseract 5 (shelled out), with a file-safety + rules engine |
-| Forensics  | Python/FastAPI microservice — ELA + copy-move + a trained tamper **CNN** (PyTorch) |
-| Storage    | Local private file store (swappable for S3 / Azure Blob) |
+| Layer | Technology |
+|---|---|
+| Frontend | React 19 + Vite, React Router, Axios |
+| Backend | ASP.NET Core 10 Web API (C#) |
+| Database | MongoDB (official .NET driver) |
+| Auth | ASP.NET Core Identity on MongoDB, JWT, roles, email OTP, optional Google sign-in |
+| OCR | Tesseract 5 (CLI) + `pdftoppm` for PDFs |
+| Forensics | Python · FastAPI · PyTorch CNN · ELA + copy-move |
+| AI | Groq (OpenAI-compatible) LLM · TF-IDF RAG over a policy knowledge base · offline mock |
+| Email | SMTP (Gmail app password) via MailKit |
+| Storage | Local private file store (swappable for S3 / Azure Blob) |
 
-## Features
+---
 
-**Security & auth**
-- **ASP.NET Core Identity** manages users on MongoDB: PBKDF2 password hashing, enforced
-  password policy, and **account lockout after 5 failed attempts** (brute-force protection)
-- JWT bearer tokens secure the API; role-based access (Customer vs Admin)
-- Optional **Continue with Google** (real Google ID-token verification server-side)
-- **Separate staff portal** at `/admin/login`; the admin email is reserved (no self-register, no Google)
+## Getting started
 
-**Customer**
-- Register / login with strong-password enforcement, plus optional **Continue with Google**
-- Complete a KYC profile (personal, address, employment) — gates applications
-- Browse 6 products (Savings, Current Account, Credit Card, Personal Loan, Home Loan,
-  Fixed Deposit) with per-product dynamic forms
-- A proper profile card (with avatar — Google photo when available) that you can edit & re-save
-- Applications auto-advance to **Under Review** once every required document is uploaded
-- Upload documents (JPG/PNG/PDF, 5 MB max) — only the ones still required
-- Real-time status tracking with a timeline, automated-check flags, and activity log
-- In-app notifications on every status change
-- **Raise support tickets**, linked to a specific application, and chat with an agent
+**Prerequisites:** .NET 10 SDK · Node.js 20+ · MongoDB on `localhost:27017` · Tesseract
+(`brew install tesseract`) · Python 3.11+ (only for the forensics service).
 
-**Admin AI support assistant (Part 2) — multi-agent + RAG + NLP**
-- "Analyze with AI" runs a **multi-agent pipeline**: (1) a **triage/NLP agent** extracts
-  **intent, entities, sentiment**; (2) a **RAG** step retrieves the most relevant **bank
-  policy/FAQ** snippets from a knowledge base; (3) a **drafting agent** writes a reply
-  **grounded in the retrieved policy** (the UI shows the **sources** it used); (4) a
-  **next-best-action agent** proposes concrete steps. It also uses the linked application's
-  real state (status, risk flags, missing documents), so output is specific, not generic.
-- PII is masked before the call; the assistant only *suggests* — the agent reviews,
-  edits ("Use this reply"), and sends. Provider is pluggable (**Groq** / OpenAI-compatible)
-  with a deterministic mock fallback; RAG retrieval is behind an interface (TF-IDF keyword
-  now, swappable for semantic embeddings).
-
-**Admin**
-- Review queue with live stats and status/risk filters
-- Full application view: customer profile, answers, documents
-- Per-document **Verify / Reject** and per-application **Approve / Reject / Request info**
-- Append-only audit log of every decision
-
-**Automated KYC verification (per upload) — robust & explainable**
-- Magic-byte file-type validation + size limit
-- SHA-256 hashing + duplicate detection across accounts
-- **Image metadata / tamper inspection** (flags files last saved in an image editor)
-- Tesseract OCR with **per-word confidence scoring** (poor scans are flagged)
-- **Document-type authenticity** — confirms the file reads like the claimed document
-- Cross-checks vs. the profile: name match, DOB match, ID-number match
-- **Real expiry detection** — reads "valid thru / expiry" dates and rejects expired IDs
-- Address-proof recency + salary-slip income vs. declared income
-- **Official registry verification (DigiLocker-style)** — the authoritative "does this ID
-  actually exist" check: the government ID is looked up against the issuer registry and the
-  holder's name/DOB are confirmed. This is the **primary genuine-vs-fraud signal**.
-- **ML forensic tamper detection** — a Python microservice runs Error Level Analysis,
-  copy-move detection, and a trained **CNN** as a *supporting* tamper signal
-- Produces a per-document **verdict** — *Appears genuine* / *Needs review* / *Likely
-  fraudulent* — with an itemised pass/warn/fail checklist. The system never auto-decides.
-
-### Forensics microservice (optional but recommended)
-The ML tamper detector lives in [`ml-service/`](ml-service/). Train once, then run it:
 ```bash
-cd ml-service
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python generate_dataset.py && .venv/bin/python train.py   # one-time
-.venv/bin/uvicorn app:app --port 8000
+# 1. Backend  → http://localhost:5105   (seeds 6 products, the admin, registry & knowledge base)
+cd backend && dotnet run --launch-profile http
+
+# 2. Frontend → http://localhost:5173
+cd frontend && npm install && npm run dev
+
+# 3. Forensics service (optional) → http://localhost:8000
+cd ml-service && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/uvicorn app:app --port 8000      # model.pt is trained once with train.py
 ```
-The backend calls it automatically and **degrades gracefully if it isn't running**
-(the rest of verification continues). See [ml-service/README.md](ml-service/README.md).
+
+| Role | Where | Credentials |
+|---|---|---|
+| Admin | `/admin/login` | the `Admin` values in `appsettings.Development.json` |
+| Customer | `/login` | register your own (email OTP) |
+
+**Testing uploads:** for a fully green Government ID check, use an ID number present in the
+seeded registry (`DbSeeder`). [`sample-documents/generate.py`](sample-documents/generate.py)
+produces a matching set of realistic specimen documents (ID, bill, payslip, bank statement,
+employment letter) for the seeded test identity.
+
+---
 
 ## Configuration
 
-Edit `backend/appsettings.json`:
+Secrets live in `backend/appsettings.Development.json` (gitignored); keep `appsettings.json` blank.
 
-- **Admin account** — exactly one email is the admin; it's seeded on startup, can't be
-  self-registered, and can't sign in via Google. Set your own credentials in
-  `appsettings.Development.json` (gitignored); leave them blank in `appsettings.json`:
-  ```json
-  "Admin": { "Email": "<your-admin-email>", "Password": "<your-admin-password>" }
-  ```
-- **Google sign-in** (optional) — paste an OAuth Client ID to enable the Google button:
-  ```json
-  "Google": { "ClientId": "<your-client-id>.apps.googleusercontent.com" }
-  ```
-  Get one at [Google Cloud Console](https://console.cloud.google.com/) → APIs & Services →
-  Credentials → Create OAuth client ID (Web application). Add `http://localhost:5173` as an
-  authorized JavaScript origin. Leave `ClientId` empty to hide the Google button entirely.
+| Setting | Purpose | Without it |
+|---|---|---|
+| `Admin: { Email, Password }` | The single staff account, seeded on startup (can't self-register or use Google) | No admin is created |
+| `Smtp: { Host, Port, User, Password, FromEmail }` | OTP and approval emails (Gmail → *App passwords*) | OTP is shown on screen in dev |
+| `Ai: { Provider, BaseUrl, ApiKey, Model }` | LLM for the support assistant (e.g. Groq `openai/gpt-oss-120b`) | Deterministic offline mock |
+| `Registry: { Provider, BaseUrl, ApiKey, ApiSecret }` | Real ID registry (DigiLocker / KYC aggregator such as Setu, Signzy) | Seeded local `mock` registry |
+| `Google: { ClientId }` | "Continue with Google" | Button hidden |
+| `Ocr: { TesseractPath, PdfToPpmPath }` | OCR binaries | — |
 
-- **Official registry / DigiLocker verification** — government IDs are checked against an
-  issuer registry (does the ID exist, does the holder match). Out of the box it uses a
-  **seeded local registry** (`mock`) so the flow works offline. To use a real government
-  source, set a provider + credentials:
-  ```json
-  "Registry": { "Provider": "digilocker", "BaseUrl": "<kyc-api-base-url>", "ApiKey": "...", "ApiSecret": "..." }
-  ```
-  Real DigiLocker/PAN/Aadhaar access is **consent-based and requires org onboarding** — the
-  practical route is a KYC aggregator that resells it with a sandbox + API key (e.g. **Setu**,
-  **Sandbox.co.in**, **Signzy**, **Cashfree**) or direct **DigiLocker Partner / APISetu**
-  registration. The `IdentityVerifier` posts `{idNumber, name, dob}` and reads back
-  `{exists, nameMatch, dobMatch}`; point `BaseUrl` at your provider's verify endpoint.
-
-- **Email OTP verification** — on registration a 6-digit code is emailed; sign-in is blocked
-  until it's verified. Configure SMTP to send real emails:
-  ```json
-  "Smtp": { "Host": "smtp.gmail.com", "Port": 587, "User": "you@gmail.com",
-            "Password": "<gmail app password>", "FromEmail": "you@gmail.com", "UseStartTls": true }
-  ```
-  For Gmail, create an **App Password** (Google Account → Security → 2-Step Verification →
-  App passwords). **If SMTP is left empty**, the app runs in dev mode: the code is logged and
-  shown on the verification screen so the flow stays fully testable without mail credentials.
-
-- **AI support assistant** — set a provider + key to use a real LLM for ticket analysis:
-  ```json
-  "Ai": { "Provider": "groq", "BaseUrl": "https://api.groq.com/openai/v1", "ApiKey": "...", "Model": "openai/gpt-oss-120b" }
-  ```
-  Groq is OpenAI-compatible (get a free key at console.groq.com; pick any chat model your
-  key can access — `GET /openai/v1/models` lists them). **If `ApiKey` is empty**, a built-in
-  deterministic mock produces realistic analysis so the feature is fully demoable offline.
-
-## Prerequisites
-
-- [.NET 10 SDK](https://dotnet.microsoft.com/download)
-- [Node.js 20+](https://nodejs.org)
-- [MongoDB](https://www.mongodb.com/try/download/community) running on `localhost:27017`
-- [Tesseract OCR](https://tesseract-ocr.github.io/) — `brew install tesseract` (macOS).
-  The path is set in `backend/appsettings.json` → `Ocr:TesseractPath`.
-
-## Running it
-
-**1. Backend** (http://localhost:5105)
-```bash
-cd backend
-dotnet run --launch-profile http
-```
-On first run it seeds the three products and a default admin account.
-
-**2. Frontend** (http://localhost:5173)
-```bash
-cd frontend
-npm install
-npm run dev
-```
-
-Open http://localhost:5173.
-
-## Demo accounts
-
-| Role     | Where            | Credentials                                             |
-|----------|------------------|--------------------------------------------------------|
-| Admin    | **/admin/login** | the `Admin` values you set in appsettings.Development.json |
-| Customer | /login           | register your own                                      |
-
-## Testing document upload
-
-Any clear image or PDF of an ID or a bill works for testing the verification pipeline.
-For a genuine-vs-flagged demo, use a Government ID number that matches the seeded registry
-(configurable in `DbSeeder`), and try an edited copy to see the tamper/flag checks.
+---
 
 ## Project structure
 
 ```
 backend/
-  Controllers/   Auth, Profile, Products, Applications, Documents, Admin, Notifications
-  Models/        User, CustomerProfile, Product, Application, KycDocument, Notification, AuditLog
-  Services/      TokenService, FileStorage, OcrEngine (Tesseract), DocumentAnalyzer,
-                 ApplicationService (eligibility + risk), NotificationService, AuditService
-  Data/          MongoDbContext, DbSeeder
-frontend/
-  src/pages/     Login, Register, Dashboard, Profile, Products, Apply,
-                 Applications, ApplicationDetail, Notifications, admin/*
-  src/components/ Layout, Icons, ui (badges/helpers), ProtectedRoute
+  Controllers/   Auth · Profile · Products · Applications · Documents · Tickets · Notifications · Admin
+  Services/      DocumentAnalyzer · OcrEngine · ForensicsClient · IdentityVerifier · FileValidator ·
+                 FileStorage · ApplicationService · AiAssistant · KnowledgeRetriever ·
+                 EmailService · NotificationService · TokenService
+  Models/ Data/  Mongo models · MongoDbContext · DbSeeder (products, admin, registry, knowledge base)
+frontend/src/
+  pages/         Login · Register · Dashboard · Profile · Products · Apply · Applications ·
+                 ApplicationDetail · Tickets · TicketDetail · Notifications · admin/*
+  components/    Layout · OtpVerify · GoogleButton · ui
+ml-service/      FastAPI forensics service · CNN training scripts
+docs/            DOCUMENT_VERIFICATION.md · AI_ASSISTANT.md · screenshots/
 ```
 
-## Notes & production path
-- File storage, OCR, and notifications sit behind interfaces (`IFileStorage`,
-  `IOcrEngine`, `NotificationService`) — swap in S3/Azure Blob, Textract/Azure Document
-  Intelligence, and SES/Azure Communication Services without touching controllers.
-- Secrets (JWT key, connection string) are in `appsettings.json` for local dev; move
-  them to a secret store for production.
+## Production notes
+
+- Storage, OCR, registry, email and the LLM all sit behind interfaces — swap in S3 / Azure Blob,
+  Textract / Azure Document Intelligence, a licensed KYC provider, SES, or another model
+  without touching the controllers.
+- Move secrets (JWT key, SMTP, API keys) to a secret store; keep the human-in-the-loop review
+  and audit log as compliance controls.
