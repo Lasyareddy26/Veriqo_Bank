@@ -306,3 +306,4 @@ docs/            DOCUMENT_VERIFICATION.md · AI_ASSISTANT.md · screenshots/
   without touching the controllers.
 - Move secrets (JWT key, SMTP, API keys) to a secret store; keep the human-in-the-loop review
   and audit log as compliance controls.
+
