@@ -1,4 +1,4 @@
-# Veriqo Bank — Digital Onboarding Portal
+# Veriqo Bank — A Digital Onboarding Portal
 
 A full-stack banking onboarding platform. Customers register, build a verified KYC profile,
 apply for banking products and upload documents that are **checked automatically** (OCR,
